@@ -160,7 +160,7 @@ python flue_universal.py <flue.dll路径>
 后期优化：
 
 1.偏移量自动提取
-
+2.文件上传功能
 
 ## 致谢
 
