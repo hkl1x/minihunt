@@ -163,6 +163,12 @@ python flue_universal.py <flue.dll路径>
 
 2.文件上传功能
 
+3.运行中断bug
+
+4.测试代理
+
+5.更新功能
+
 ## 致谢
 
 - [WMPFDebugger](https://github.com/evi0s/WMPFDebugger) 
