@@ -202,14 +202,25 @@ class ProxyCapture:
     _LOCAL_LOG_PREFIX = "[mitmdump] "
 
     def _mitmdump_exe(self) -> str:
-        """定位 mitmdump 可执行文件（Scripts 目录或 PATH）"""
+        """定位 mitmdump 可执行文件。
+
+        必须优先用「与当前解释器同一个环境」里的 mitmdump：venv 布局下
+        sys.executable 就在 .venv\\Scripts\\python.exe，mitmdump.exe 与之同级；
+        而系统布局下（site-packages 安装）mitmdump.exe 位于
+        <python 前缀>\\Scripts\\。两种布局都要覆盖，否则会回退到 PATH 上的
+        其它 mitmdump（例如别的 Python 装的不兼容版本），子进程启动即崩。
+        """
         import shutil
         import sys
-        cand = os.path.join(os.path.dirname(sys.executable), "Scripts", "mitmdump.exe")
-        if os.path.exists(cand):
-            return cand
+        scripts_dir = os.path.dirname(sys.executable)
+        exe_names = ["mitmdump.exe"] if os.name == "nt" else ["mitmdump"]
+        for d in (scripts_dir, os.path.join(scripts_dir, "Scripts")):
+            for name in exe_names:
+                cand = os.path.join(d, name)
+                if os.path.exists(cand):
+                    return cand
         found = shutil.which("mitmdump")
-        return found or "mitmdump"
+        return found or ("mitmdump.exe" if os.name == "nt" else "mitmdump")
 
     def _spawn_mitmdump(self):
         """启动 mitmdump 子进程（local 模式），输出直接落盘便于诊断"""
