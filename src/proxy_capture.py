@@ -32,6 +32,138 @@ from typing import Callable, Dict, List, Optional
 _NOISE_PREFIXES = ("data:", "blob:")
 
 
+# ── Windows Job Object：进程组级联终止 ──
+# mitmdump 以独立子进程运行，而主服务随时可能被强杀（Stop-Process -Force、
+# 任务管理器结束、启动脚本重启旧实例）。此时子进程会变成孤儿，继续占用端口
+# 与流量拦截规则，累积后表现为「代理端口被占 / 抓包通道错乱」。
+# Job Object + KILL_ON_JOB_CLOSE 让内核在 Job 句柄随主进程一并失效时，
+# 自动终止组内全部进程，从根上消除孤儿。
+# 参考: https://learn.microsoft.com/windows/win32/procthread/job-objects
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_SET_QUOTA = 0x0100
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", ctypes.c_ulong),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_ulong),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_ulong),
+        ("SchedulingClass", ctypes.c_ulong),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _WinJob:
+    """Windows Job Object 包装：组内进程随 Job 句柄关闭而被内核级联终止。
+
+    仅在 Windows 生效；其它平台或创建失败时静默降级（不影响功能，
+    只是失去「父进程被强杀时自动清理子进程」这项保险）。
+    """
+
+    def __init__(self):
+        self._hjob = None
+        self._k32 = None
+        self._last_error = 0
+
+    def create(self) -> bool:
+        """创建 Job 并设置 KILL_ON_JOB_CLOSE。失败返回 False（调用方降级）。"""
+        if os.name != "nt":
+            return False
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            k32.SetInformationJobObject.restype = ctypes.c_int
+            k32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                                   ctypes.c_void_p, ctypes.c_ulong]
+            k32.AssignProcessToJobObject.restype = ctypes.c_int
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+            hjob = k32.CreateJobObjectW(None, None)
+            if not hjob:
+                return False
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(
+                    hjob, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(hjob)
+                return False
+            self._k32 = k32
+            self._hjob = hjob
+            return True
+        except Exception:
+            self._hjob = None
+            self._k32 = None
+            return False
+
+    def assign(self, pid: int) -> bool:
+        """把进程加入 Job。失败只失去级联终止能力，不影响抓包功能。
+
+        失败必须显式返回 False 并让调用方记录——静默失败会让"父进程被强杀
+        时子进程变孤儿"这个问题以极难排查的形式回归。
+        """
+        if not self._hjob or self._k32 is None:
+            return False
+        try:
+            h = self._k32.OpenProcess(
+                _PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, int(pid))
+            if not h:
+                return False
+            try:
+                ctypes.set_last_error(0)
+                ok = bool(self._k32.AssignProcessToJobObject(self._hjob, h))
+                if not ok:
+                    self._last_error = ctypes.get_last_error()
+                return ok
+            finally:
+                self._k32.CloseHandle(h)
+        except Exception as e:
+            self._last_error = getattr(e, "errno", 0) or repr(e)
+            return False
+
+    def close(self):
+        """关闭 Job 句柄 —— 触发 KILL_ON_JOB_CLOSE，组内进程立即终止。"""
+        if self._hjob and self._k32 is not None:
+            try:
+                self._k32.CloseHandle(self._hjob)
+            except Exception:
+                pass
+        self._hjob = None
+        self._k32 = None
+
+
 class _CaptureAddon:
     """mitmproxy addon：把请求/响应推给 ProxyCapture 的回调"""
 
@@ -85,6 +217,7 @@ class ProxyCapture:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._pending: Dict[str, dict] = {}  # flow id -> capture entry
         self._proc: Optional[subprocess.Popen] = None   # local 模式 mitmdump 子进程
+        self._job: Optional[_WinJob] = None             # 进程组（父进程被杀时级联清理）
         self._child_log = None                          # 子进程日志文件句柄
         self._tail_thread: Optional[threading.Thread] = None  # JSONL 落盘解析线程
         self._tail_stop = threading.Event()
@@ -202,14 +335,40 @@ class ProxyCapture:
     _LOCAL_LOG_PREFIX = "[mitmdump] "
 
     def _mitmdump_exe(self) -> str:
-        """定位 mitmdump 可执行文件（Scripts 目录或 PATH）"""
+        """定位 mitmdump 可执行文件。
+
+        必须优先用「与当前解释器同一个环境」里的 mitmdump：venv 布局下
+        sys.executable 就在 .venv\\Scripts\\python.exe，mitmdump.exe 与之同级；
+        而系统布局下（site-packages 安装）mitmdump.exe 位于
+        <python 前缀>\\Scripts\\。两种布局都要覆盖，否则会回退到 PATH 上的
+        其它 mitmdump（例如别的 Python 装的不兼容版本），子进程启动即崩。
+        """
         import shutil
         import sys
-        cand = os.path.join(os.path.dirname(sys.executable), "Scripts", "mitmdump.exe")
-        if os.path.exists(cand):
-            return cand
+        scripts_dir = os.path.dirname(sys.executable)
+        exe_names = ["mitmdump.exe"] if os.name == "nt" else ["mitmdump"]
+        for d in (scripts_dir, os.path.join(scripts_dir, "Scripts")):
+            for name in exe_names:
+                cand = os.path.join(d, name)
+                if os.path.exists(cand):
+                    return cand
         found = shutil.which("mitmdump")
-        return found or "mitmdump"
+        return found or ("mitmdump.exe" if os.name == "nt" else "mitmdump")
+
+    def _mitmdump_cmd(self) -> List[str]:
+        """构造 mitmdump 启动命令。
+
+        优先用「当前解释器 + -c 入口」单进程启动：venv 里的 console-script
+        (mitmdump.exe) 会再 spawn 一个真实解释器，形成两层进程树——既难以
+        清理，也让进程组管理失效。-c 方式只有一层进程，且保证与当前环境
+        （同一份 mitmproxy / 同版本依赖）一致。
+
+        注：不能用 `python -m mitmproxy.tools.dump`，该模块没有 __main__ 入口，
+        -m 导入后什么都不执行（静默退出 0）。
+        """
+        import sys
+        entry = "from mitmproxy.tools.main import mitmdump; mitmdump()"
+        return [sys.executable, "-c", entry]
 
     def _spawn_mitmdump(self):
         """启动 mitmdump 子进程（local 模式），输出直接落盘便于诊断"""
@@ -221,11 +380,10 @@ class ProxyCapture:
         # stdout 重定向到文件时 Python 默认块缓冲，"Local redirector started"
         # 会滞留缓冲区导致就绪检测永远超时，必须强制无缓冲
         env["PYTHONUNBUFFERED"] = "1"
-        exe = self._mitmdump_exe()
         self._child_log = open(self._LOCAL_CHILD_LOG, "w",
                                encoding="utf-8", errors="replace", buffering=1)
         self._proc = subprocess.Popen(
-            [exe,
+            self._mitmdump_cmd() + [
              "--listen-host", self.host, "--listen-port", str(self.port),
              "--mode", f"local:{self.process_spec}",
              # 禁用 HTTP/2：有赞等网关返回带尾随空格的 h2 响应头，
@@ -237,6 +395,18 @@ class ProxyCapture:
             env=env, cwd=os.path.dirname(os.path.abspath(__file__)),
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
+        # 收进 Job Object：主服务无论正常退出还是被强杀，内核都会终止
+        # 组内进程，杜绝 mitmdump 变成孤儿继续占端口/拦截规则
+        if self._job is None:
+            self._job = _WinJob()
+        if not self._job._hjob:
+            self._job.create()
+        if self._job.assign(self._proc.pid):
+            self._log("info", "[proxy] mitmdump 已纳入进程组（父进程退出时自动清理）")
+        else:
+            self._log("warn", "[proxy] mitmdump 加入进程组失败（err=%s），"
+                               "父进程被强杀时可能残留孤儿进程"
+                     % (self._job._last_error or "unknown"))
 
     def _poll_child_log(self):
         """从子进程日志文件识别就绪信号（子进程输出已落盘，无需管道）"""
@@ -475,15 +645,32 @@ class ProxyCapture:
     def _stop_local(self):
         """停止 mitmdump 子进程与解析线程"""
         self._tail_stop.set()
+        proc = self._proc
         try:
-            if self._proc and self._proc.poll() is None:
-                self._proc.terminate()
+            if proc and proc.poll() is None:
+                # 先按进程树杀（/T 连子进程一起清），避免留下孙进程孤儿
                 try:
-                    self._proc.wait(timeout=5)
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   capture_output=True, timeout=15)
                 except Exception:
-                    self._proc.kill()
+                    pass
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        proc.kill()
+                except Exception:
+                    pass
         except Exception:
             pass
+        # 关闭 Job：触发 KILL_ON_JOB_CLOSE，组内残余进程一并终止
+        if self._job is not None:
+            try:
+                self._job.close()
+            except Exception:
+                pass
+            self._job = None
         # mitmdump 退出时不会带走 windows-redirector（设计上避免 UAC），
         # 但它会把拦截规则置空；仅当残留时才需要提权清理
         # 若是 terminate 硬杀（没有优雅退出机会），拦截规则可能残留形成

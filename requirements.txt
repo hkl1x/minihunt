@@ -14,8 +14,12 @@ python-multipart>=0.0.9
 httpx>=0.27
 
 # ===== 小程序引擎（src/engine.py：Frida 注入 + CDP WebSocket）=====
-frida>=16.0.0,<17
-websockets>=12.0,<14
+# frida 必须 >=17：pyproject / uv.lock 锁定 17.x，且 frida 17 的
+# device.enumerate_processes(scope="metadata") 是 engine.py 取 WMPF PID 的依据。
+frida>=17.0.0
+# websockets 不设上限：engine.py 用的是 websockets.server.serve（asyncio 实现），
+# websockets 17.x 实测可用；<14 的上限会把版本锁死在已过时的分支上。
+websockets>=12.0
 
 # ===== WMPF 调试协议（src/third_party/wmpf_debug_pb2.py 生成代码要求 >=6.31.1）=====
 protobuf>=6.31.1

@@ -120,8 +120,16 @@ class AIProviderManager:
             if self.config.provider == AIConfig.PROVIDER_ANTHROPIC and not self.config.anthropic_api_key.strip():
                 raise ValueError("Anthropic API Key 未配置 — 请在「模型列表」页填写并保存")
             if self.config.provider == AIConfig.PROVIDER_ANTHROPIC:
+                # NOTE: do NOT run _normalize() on this branch. _chat_anthropic
+                # consumes the Agent's INTERNAL format (tool_calls[{id,name,arguments(dict)}])
+                # and converts it to Anthropic's tool_use blocks itself.
+                # _normalize() rewrites tool_calls into the OpenAI nested shape
+                # (name/arguments live under "function"), so the subsequent
+                # tc["name"] lookup raises KeyError('name') and kills the whole
+                # task on the 2nd round (round 1 has no tool_calls yet, so it
+                # silently works and the failure looks random).
                 return await self._chat_with_retry(
-                    self._chat_anthropic, self._normalize(messages), tools, max_tokens)
+                    self._chat_anthropic, messages, tools, max_tokens)
             elif self.config.provider == AIConfig.PROVIDER_OLLAMA:
                 return await self._chat_with_retry(
                     self._chat_ollama, self._normalize(messages), tools, max_tokens)
@@ -302,11 +310,16 @@ class AIProviderManager:
                 if m.get("content"):
                     content.append({"type": "text", "text": m["content"]})
                 for tc in m["tool_calls"]:
+                    # 用 .get 兜底：任何一条 tool_call 字段缺失都不该让整个任务
+                    # 以 KeyError 收场（网关聚合丢字段 / 历史从外部导入都可能触发）。
+                    args_in = tc.get("arguments")
+                    if not isinstance(args_in, dict):
+                        args_in = {}
                     content.append({
                         "type": "tool_use",
-                        "id": tc["id"],
-                        "name": tc["name"],
-                        "input": tc["arguments"],
+                        "id": tc.get("id", ""),
+                        "name": tc.get("name", ""),
+                        "input": args_in,
                     })
                 conv.append({"role": "assistant", "content": content})
             else:
