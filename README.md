@@ -111,11 +111,24 @@ AI 渗透 Agent 可调用的全部内置工具，按测试阶段分组：
 
 ### 1. 安装依赖
 
-需要 Python 3.10+
+需要 Python 3.12+（mitmproxy 12 官方只支持 3.12 及以上，低版本无法求解依赖）
+
+推荐用 `uv` 在项目内建独立虚拟环境，避免污染系统 Python：
 
 ```bash
-pip install -r requirements.txt
+uv venv --python 3.12 .venv
+uv sync                 # 按 pyproject/uv.lock 装齐全部依赖
 ```
+
+或用传统方式：
+
+```bash
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+```
+
+> ⚠️ 不要直接 `pip install` 到系统 Python：生成代码 `src/third_party/wmpf_debug_pb2.py` 要求 protobuf ≥ 6.31.1，
+> 且抓包通道依赖 mitmproxy ≥ 12，两者都会让系统环境里的旧版本不兼容。
 
 ### 2. 配置微信路径
 
