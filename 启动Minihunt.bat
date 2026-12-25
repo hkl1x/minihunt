@@ -59,7 +59,10 @@ cd /d "%ROOT%"
 echo [%date% %time%] elevated instance started >> "%BOOTLOG%"
 
 echo [1/5] killing old service instances...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -match 'webapp_server' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+:: ---- also kill leftover mitmdump children: the proxy runs as a separate   ----
+:: ---- process, and killing the service with -Force can leave it orphaned  ----
+:: ---- (holding the proxy port and the traffic interception rules).        ----
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -match 'webapp_server|mitmproxy.tools.main' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
 timeout /t 2 /nobreak >nul
 
 echo [2/5] launching WeChat (wechat_exe in minihunt_config.json)...
